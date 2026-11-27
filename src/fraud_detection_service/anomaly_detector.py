@@ -1,107 +1,96 @@
 import logging
-import numpy as np
 from typing import Optional
+from pydantic import BaseModel, Field
 
-from .ollama_base import OllamaBase
-from src.config import LLM_MODEL_NAME, OLLAMA_MAX_RETRIES, OLLAMA_BASE_DELAY
+from common_framework.core.llm import BaseLLMClient, ChatMessage, LLMFactory, Role
+from common_framework.guardrails.sanitizer import PIISanitizer, RedactionStrategy
+
+from src.config import LLM_MODEL_NAME
 from src.transaction import Transaction
 
 logger = logging.getLogger(__name__)
 
-class AnomalyDetector(OllamaBase):
+
+class AnomalyDecision(BaseModel):
+    """Typed structured output schema for LLM fraud classification."""
+
+    is_fraudulent: bool = Field(description="True if transaction exhibits fraud indicators, False if normal.")
+    confidence: float = Field(ge=0.0, le=1.0, description="Classification confidence score.")
+    rationale: str = Field(description="Brief one-sentence justification.")
+
+
+class AnomalyDetector:
     """
-    Transaction anomaly detector.
-    Implements a hybrid decision architecture:
-    1. If Ollama is active: Semantic reasoning via local LLM with structured fraud prompt.
-    2. Resilient fallback: Domain statistical heuristics based on balance ratios, login attempts, and durations.
+    Hybrid transaction anomaly detector powered by common_framework:
+    1. Sanitizes PII (IPs, cards, emails) before LLM inference via PIISanitizer.
+    2. Requests typed Pydantic output via complete_structured().
+    3. Falls back seamlessly to calibrated financial domain heuristics when offline.
     """
+
     def __init__(
         self,
         model_name: str = LLM_MODEL_NAME,
-        max_retries: int = OLLAMA_MAX_RETRIES,
-        base_delay: float = OLLAMA_BASE_DELAY
-    ):
-        super().__init__(model_name=model_name, max_retries=max_retries, base_delay=base_delay)
-        self.logger = logging.getLogger(__name__)
-
-    def _predict_with_llm(self, transaction: Transaction) -> Optional[bool]:
-        """
-        Executes classification inference through the local Ollama LLM.
-        """
-        transaction_str = transaction.to_string_for_embedding()
-
-        system_prompt = (
-            "You are a senior banking cybersecurity and fraud detection analyst. "
-            "Your task is to analyze the transaction details and classify it deterministically as FRAUDULENT or NORMAL. "
-            "Respond strictly with a single word: 'FRAUDULENT' or 'NORMAL'. "
-            "Fraud indicators: transactions draining over 70% of account balance, multiple failed login attempts "
-            "followed by rapid transaction execution (<40s), amounts disproportionate to customer age or balance."
-        )
-
-        user_prompt = f"Evaluate the following transaction:\n{transaction_str}\n\nIs it FRAUDULENT or NORMAL?"
-
-        try:
-            response = self.chat_request(
-                messages=[
-                    {'role': 'system', 'content': system_prompt},
-                    {'role': 'user', 'content': user_prompt},
-                ],
-                options={'temperature': 0.1, 'num_predict': 10}
-            )
-            content = response.get('message', {}).get('content', '').strip().upper()
-
-            if "FRAUDULENT" in content:
-                self.logger.info("Ollama classified as: FRAUDULENT")
-                return True
-            elif "NORMAL" in content:
-                self.logger.info("Ollama classified as: NORMAL")
-                return False
-            return None
-        except Exception as e:
-            self.logger.warning(f"Error during Ollama LLM evaluation ({e}). Falling back to heuristic rules.")
-            return None
+        llm_client: Optional[BaseLLMClient] = None,
+        sanitizer: Optional[PIISanitizer] = None,
+    ) -> None:
+        self.model_name = model_name
+        self.llm_client = llm_client or LLMFactory.create("ollama", model=model_name)
+        self.sanitizer = sanitizer or PIISanitizer(default_strategy=RedactionStrategy.MASK)
 
     def _rule_based_detection(self, transaction: Transaction) -> bool:
-        """
-        Calibrated domain heuristics for bank transaction datasets.
-        Evaluates account draining, credential attacks, and behavioral spending imbalances.
-        """
+        """Calibrated financial heuristics for bank transaction datasets."""
         amt = transaction.TransactionAmount
         bal = transaction.AccountBalance
         logins = transaction.LoginAttempts
         duration = transaction.TransactionDuration
         device = transaction.DeviceID.lower()
 
-        # Rule 1: Severe account balance depletion (> 75% of balance with substantial amount)
         if bal > 0 and (amt / bal) > 0.75 and amt > 1000:
             return True
-
-        # Rule 2: Brute force / automated bot signature (>= 3 login attempts and duration < 40s)
         if logins >= 3 and duration < 40:
             return True
-
-        # Rule 3: Extreme transaction amount with unknown device or repeated login attempts
         if amt > 3000 and ("unknown" in device or logins >= 2):
             return True
-
-        # Rule 4: Abnormally fast execution for high-value transaction
         if amt > 2500 and duration < 15:
             return True
-
-        # Rule 5: Student or young demographic (<25) with high amount (>1500) and low/drained balance
         if transaction.CustomerAge < 25 and amt > 1500 and (bal < 500 or (bal > 0 and amt / bal > 0.6)):
             return True
-
         return False
 
-    def predict_fraud(self, embedding: np.ndarray, transaction: Transaction) -> bool:
+    async def predict_fraud(self, transaction: Transaction) -> tuple[bool, int]:
         """
-        Entry point for transaction anomaly detection.
-        Combines LLM reasoning when Ollama is available with calibrated financial heuristics.
+        Evaluate whether a transaction is fraudulent.
+        Returns (is_fraudulent, pii_entities_redacted_count).
         """
-        if self.is_service_available():
-            decision = self._predict_with_llm(transaction)
-            if decision is not None:
-                return decision
+        raw_text = transaction.to_string_for_embedding()
+        sanitized = self.sanitizer.sanitize(raw_text)
+        redacted_count = len(sanitized.entities_found)
 
-        return self._rule_based_detection(transaction)
+        messages = [
+            ChatMessage(
+                role=Role.SYSTEM,
+                content=(
+                    "You are a senior banking cybersecurity and fraud detection analyst. "
+                    "Analyze the sanitized transaction and classify it accurately. "
+                    "Fraud indicators: draining >70% of balance, >=3 failed logins with rapid execution (<40s), "
+                    "or amounts disproportionate to customer age/balance."
+                ),
+            ),
+            ChatMessage(
+                role=Role.USER,
+                content=f"Evaluate this transaction:\n{sanitized.sanitized_text}",
+            ),
+        ]
+
+        try:
+            decision = await self.llm_client.complete_structured(
+                messages=messages,
+                response_model=AnomalyDecision,
+                model=self.model_name,
+                temperature=0.1,
+            )
+            logger.info("LLM structured decision: is_fraudulent=%s (confidence=%.2f)", decision.is_fraudulent, decision.confidence)
+            return decision.is_fraudulent, redacted_count
+        except Exception as exc:
+            logger.debug("LLM structured classification unavailable (%s). Using financial heuristics.", exc)
+            return self._rule_based_detection(transaction), redacted_count

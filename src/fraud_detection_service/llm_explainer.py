@@ -1,32 +1,43 @@
 import logging
-from typing import Dict, Any
+from typing import Any, Optional
+from pydantic import BaseModel, Field
 
-from .ollama_base import OllamaBase
-from src.config import LLM_MODEL_NAME, LLM_TEMPERATURE, OLLAMA_MAX_RETRIES, OLLAMA_BASE_DELAY
+from common_framework.core.llm import BaseLLMClient, ChatMessage, LLMFactory, Role
+from common_framework.eval.hallucination import HallucinationDetector, HallucinationReport
+from common_framework.guardrails.sanitizer import PIISanitizer, RedactionStrategy
+
+from src.config import LLM_MODEL_NAME, LLM_TEMPERATURE
 
 logger = logging.getLogger(__name__)
 
-class LLMExplainer(OllamaBase):
+
+class AuditExplanationOutput(BaseModel):
+    """Structured audit report output from LLM."""
+
+    explanation: str = Field(description="Concise technical audit explanation citing matched rules and mitigations.")
+
+
+class LLMExplainer:
     """
-    Natural language explanation generator for fraud analysts.
-    Combines contextual generation with Ollama LLM and a structured synthetic
-    generator fallback for high availability in production environments.
+    Natural language audit explainer with PII redaction and hallucination verification.
     """
+
     def __init__(
         self,
         model_name: str = LLM_MODEL_NAME,
         temperature: float = LLM_TEMPERATURE,
-        max_retries: int = OLLAMA_MAX_RETRIES,
-        base_delay: float = OLLAMA_BASE_DELAY
-    ):
-        super().__init__(model_name=model_name, max_retries=max_retries, base_delay=base_delay)
+        llm_client: Optional[BaseLLMClient] = None,
+        sanitizer: Optional[PIISanitizer] = None,
+        hallucination_detector: Optional[HallucinationDetector] = None,
+    ) -> None:
+        self.model_name = model_name
         self.temperature = temperature
+        self.llm_client = llm_client or LLMFactory.create("ollama", model=model_name)
+        self.sanitizer = sanitizer or PIISanitizer(default_strategy=RedactionStrategy.MASK)
+        self.hallucination_detector = hallucination_detector or HallucinationDetector()
 
-    def _generate_fallback_explanation(self, transaction_details: str, fraud_context: Dict[str, Any]) -> str:
-        """
-        Generates a rigorous technical rationale grounded in activated RAG rules
-        when the local LLM service is offline or unreachable.
-        """
+    def _generate_fallback_explanation(self, fraud_context: dict[str, Any]) -> str:
+        """Structured audit rationale grounded in activated RAG rules when LLM is offline."""
         risk_level = fraud_context.get("risk_level", "HIGH")
         tags = ", ".join(fraud_context.get("tags", ["Anomalous Behavior"]))
         descriptions = fraud_context.get("rule_descriptions", [])
@@ -40,31 +51,53 @@ class LLMExplainer(OllamaBase):
             f"Recommended mitigation actions: {mitigations_str}"
         )
 
-    def generate_explanation(self, transaction_details: str, fraud_context: Dict[str, Any]) -> str:
+    async def generate_explanation(
+        self,
+        transaction_details: str,
+        fraud_context: dict[str, Any],
+    ) -> tuple[str, HallucinationReport]:
         """
-        Generates a natural language technical audit report justifying the fraud alert.
+        Generate an audit explanation (with PII sanitized before LLM prompt)
+        and verify its groundedness against retrieved rules via HallucinationDetector.
         """
-        if self.is_service_available():
-            rules_context_str = "\n".join(fraud_context.get("rule_descriptions", []))
-            prompt = (
-                "You are an expert risk and financial cybersecurity analyst.\n"
-                "Provide a concise technical rationale (maximum 3 paragraphs) explaining why this transaction "
-                "was flagged as suspicious, citing the activated rules context and suggesting mitigation actions.\n\n"
-                f"🧾 TRANSACTION DETAILS:\n{transaction_details}\n\n"
-                f"📚 ACTIVATED RAG RULES CONTEXT:\n{rules_context_str}\n"
-                f"Risk Level: {fraud_context.get('risk_level', 'HIGH')}\n\n"
-                "🔍 EVALUATION REPORT:\n"
+        sanitized_tx = self.sanitizer.sanitize(transaction_details).sanitized_text
+        rule_descriptions: list[str] = fraud_context.get("rule_descriptions", [])
+        rules_context_str = "\n".join(rule_descriptions)
+
+        explanation_text: Optional[str] = None
+        messages = [
+            ChatMessage(
+                role=Role.SYSTEM,
+                content=(
+                    "You are an expert financial cybersecurity risk analyst. "
+                    "Provide a concise technical rationale explaining why this transaction was flagged, "
+                    "strictly grounded in the provided RAG rules and suggested mitigations."
+                ),
+            ),
+            ChatMessage(
+                role=Role.USER,
+                content=(
+                    f"TRANSACTION DETAILS (Sanitized):\n{sanitized_tx}\n\n"
+                    f"ACTIVATED RAG RULES:\n{rules_context_str}\n"
+                    f"Risk Level: {fraud_context.get('risk_level', 'HIGH')}"
+                ),
+            ),
+        ]
+
+        try:
+            structured = await self.llm_client.complete_structured(
+                messages=messages,
+                response_model=AuditExplanationOutput,
+                model=self.model_name,
+                temperature=self.temperature,
             )
+            explanation_text = structured.explanation.strip()
+        except Exception as exc:
+            logger.debug("LLM explanation unavailable (%s). Using grounded template fallback.", exc)
 
-            try:
-                response = self.generate_request(
-                    prompt=prompt,
-                    options={'temperature': self.temperature, 'num_predict': 250}
-                )
-                generated_text = response.get('response', '').strip()
-                if generated_text:
-                    return generated_text
-            except Exception as e:
-                logger.warning(f"LLM generation failed ({e}). Employing structured fallback generator.")
+        if not explanation_text:
+            explanation_text = self._generate_fallback_explanation(fraud_context)
 
-        return self._generate_fallback_explanation(transaction_details, fraud_context)
+        grounding_context = rule_descriptions + fraud_context.get("mitigation_steps", []) + [sanitized_tx]
+        report = self.hallucination_detector.detect(answer=explanation_text, context=grounding_context)
+        return explanation_text, report
