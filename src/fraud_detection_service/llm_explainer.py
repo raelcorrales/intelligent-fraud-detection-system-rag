@@ -17,9 +17,38 @@ class AuditExplanationOutput(BaseModel):
     explanation: str = Field(description="Concise technical audit explanation citing matched rules and mitigations.")
 
 
+class ExplanationResult:
+    """
+    Detailed audit explanation result distinguishing grounded, ungrounded,
+    and unevaluated states.
+    Supports 2-element tuple unpacking (explanation, hallucination_report)
+    for backward compatibility.
+    """
+
+    def __init__(
+        self,
+        explanation: str,
+        grounding_status: str,
+        is_grounded: Optional[bool] = None,
+        grounding_score: Optional[float] = None,
+        hallucination_report: Optional[HallucinationReport] = None,
+    ) -> None:
+        self.explanation = explanation
+        self.grounding_status = grounding_status
+        self.is_grounded = is_grounded
+        self.grounding_score = grounding_score
+        self.hallucination_report = hallucination_report
+
+    def __iter__(self):
+        yield self.explanation
+        yield self.hallucination_report
+
+
 class LLMExplainer:
     """
     Natural language audit explainer with PII redaction and hallucination verification.
+    Suppresses ungrounded explanations, differentiates evaluation states,
+    and returns explicit notifications when evidence is insufficient.
     """
 
     def __init__(
@@ -55,15 +84,30 @@ class LLMExplainer:
         self,
         transaction_details: str,
         fraud_context: dict[str, Any],
-    ) -> tuple[str, HallucinationReport]:
+    ) -> ExplanationResult:
         """
-        Generate an audit explanation (with PII sanitized before LLM prompt)
-        and verify its groundedness against retrieved rules via HallucinationDetector.
+        Generate an audit explanation and verify its groundedness against retrieved rules.
+        Distinguishes between grounded, ungrounded (rejected), and unevaluated states.
         """
         sanitized_tx = self.sanitizer.sanitize(transaction_details).sanitized_text
         rule_descriptions: list[str] = fraud_context.get("rule_descriptions", [])
-        rules_context_str = "\n".join(rule_descriptions)
 
+        # If no rule evidence exists, do not claim grounding or deliver unbacked explanation
+        if not rule_descriptions:
+            explicit_msg = (
+                "Fraud Alert (No rule evidence): Transaction flagged by anomaly detection, "
+                "but no specific fraud rules were retrieved from the knowledge base. "
+                "Action required: manual review by security analyst without rule certification."
+            )
+            return ExplanationResult(
+                explanation=explicit_msg,
+                grounding_status="unevaluated",
+                is_grounded=None,
+                grounding_score=None,
+                hallucination_report=None,
+            )
+
+        rules_context_str = "\n".join(rule_descriptions)
         explanation_text: Optional[str] = None
         messages = [
             ChatMessage(
@@ -100,4 +144,26 @@ class LLMExplainer:
 
         grounding_context = rule_descriptions + fraud_context.get("mitigation_steps", []) + [sanitized_tx]
         report = self.hallucination_detector.detect(answer=explanation_text, context=grounding_context)
-        return explanation_text, report
+
+        if report.is_grounded:
+            return ExplanationResult(
+                explanation=explanation_text,
+                grounding_status="grounded",
+                is_grounded=True,
+                grounding_score=float(report.overall_grounding_score),
+                hallucination_report=report,
+            )
+
+        rejected_msg = (
+            f"Fraud Alert (Ungrounded explanation rejected): The generated rationale failed verification "
+            f"against activated rules (grounding score: {report.overall_grounding_score:.2f}). "
+            f"Activated rule IDs: {', '.join(fraud_context.get('matched_rule_ids', []))}. "
+            f"Action required: manual security review; automated explanation suppressed."
+        )
+        return ExplanationResult(
+            explanation=rejected_msg,
+            grounding_status="ungrounded",
+            is_grounded=False,
+            grounding_score=float(report.overall_grounding_score),
+            hallucination_report=report,
+        )

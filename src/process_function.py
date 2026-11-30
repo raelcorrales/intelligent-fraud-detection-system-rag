@@ -8,7 +8,7 @@ from common_framework.rag.vectorstore import InMemoryVectorStore
 from src.transaction import Transaction
 from src.fraud_detection_service.anomaly_detector import AnomalyDetector
 from src.fraud_detection_service.embedding_rule_utils import (
-    embed_with_fallback,
+    embed_with_metadata,
     load_and_embed_rules,
 )
 from src.fraud_detection_service.llm_explainer import LLMExplainer
@@ -38,62 +38,85 @@ async def process_transaction_async(
     """
     Async orchestrator of the fraud detection & explainability pipeline:
     1. Parse & validate bank transaction domain object.
-    2. Vectorize transaction text (Ollama embeddings with Mock fallback).
-    3. Classify anomaly (PIISanitizer + Structured LLM Output + Heuristic fallback).
-    4. Retrieve fraud rules via Hybrid Search (Dense + BM25 RRF).
-    5. Generate explanation & verify groundedness via HallucinationDetector.
+    2. Protect sensitive identifiers before embedding & text search.
+    3. Evaluate anomaly status, exposing decision origin (LLM vs heuristics).
+    4. Guard vector search compatibility, falling back to lexical or deterministic modes.
+    5. Generate explanation and evaluate grounding (distinguishing grounded, ungrounded, and unevaluated).
+    6. Ensure internal logs and returned strings sanitize sensitive data.
     """
     with trace_span("process_transaction") as span:
         try:
             transaction = Transaction(transaction_data)
         except Exception as exc:
-            logger.error("Failed to parse transaction data: %s", exc)
+            logger.error("Failed to validate transaction data: %s", exc)
             return {"error": f"Invalid transaction data: {exc}"}
 
-        span.attributes["transaction_id"] = transaction.TransactionID
+        masked_tx_id = transaction.mask_identifier(transaction.TransactionID)
+        masked_acc_id = transaction.mask_identifier(transaction.AccountID)
+        span.attributes["transaction_id"] = masked_tx_id
 
+        # Central cache access
         if vector_store is None or raw_rules is None:
             vector_store, raw_rules = await load_and_embed_rules()
 
         anomaly_detector, llm_explainer = get_or_create_components()
         rag_retriever = RAGRetriever(vector_store=vector_store, raw_rules=raw_rules)
 
-        transaction_details_str = transaction.to_string_for_embedding()
+        # Protected string representation for embeddings and retrieval (PII sanitized)
+        protected_retrieval_str = transaction.to_retrieval_text(protect_sensitive=True)
 
-        # STEP 1: Dense Vector Embedding
-        embeddings = await embed_with_fallback([transaction_details_str])
-        transaction_embedding = embeddings[0]
+        # STEP 1: Dense Vector Embedding with failure guard
+        transaction_embedding: Optional[list[float]] = None
+        query_provider_info: Optional[tuple[str, str]] = None
+        embedding_shape: list[int] = []
 
-        # STEP 2: Anomaly Detection (PII-sanitized)
-        is_fraudulent, pii_redacted_count = await anomaly_detector.predict_fraud(transaction)
+        try:
+            embeddings, emb_meta = await embed_with_metadata([protected_retrieval_str])
+            if embeddings:
+                transaction_embedding = embeddings[0]
+                query_provider_info = (emb_meta["provider"], emb_meta["model"])
+                embedding_shape = [len(transaction_embedding)]
+        except Exception as exc:
+            logger.warning("Query vectorization unavailable (%s). Degrading to lexical/deterministic search.", exc)
+
+        # STEP 2: Anomaly Detection with origin reporting
+        anomaly_result = await anomaly_detector.detect_anomaly(transaction)
+        is_fraudulent = anomaly_result.is_fraudulent
+        pii_redacted_count = anomaly_result.pii_redacted_count
+
         span.attributes["is_fraudulent"] = is_fraudulent
         span.attributes["pii_redacted_count"] = pii_redacted_count
+        span.attributes["anomaly_source"] = anomaly_result.source
 
         return_data = transaction_data.copy()
         return_data.update({
             "is_fraudulent": is_fraudulent,
             "pii_redacted_count": pii_redacted_count,
-            "transaction_details_str_for_llm": transaction_details_str,
-            "transaction_embedding_shape": [len(transaction_embedding)],
+            "transaction_details_str_for_llm": protected_retrieval_str,
+            "transaction_embedding_shape": embedding_shape,
+            "anomaly_detection_source": anomaly_result.source,
+            "anomaly_decision_data": anomaly_result.decision_data,
         })
 
         if is_fraudulent:
             logger.warning(
-                "🚨 Suspicious Transaction Detected: ID %s | Amount: $%.2f | Account: %s",
-                transaction.TransactionID,
+                "🚨 Suspicious Transaction Detected: ID %s | Amount: $%.2f | Account: %s (Source: %s)",
+                masked_tx_id,
                 transaction.TransactionAmount,
-                transaction.AccountID,
+                masked_acc_id,
+                anomaly_result.source,
             )
 
-            # STEP 3: Hybrid RAG Retrieval (Dense + BM25 RRF)
+            # STEP 3: RAG Retrieval (Dense + BM25 RRF or degraded lexical/deterministic)
             fraud_context = await rag_retriever.retrieve_context(
                 transaction=transaction,
                 transaction_embedding=transaction_embedding,
+                query_provider_info=query_provider_info,
             )
 
-            # STEP 4: Audit Explanation + Hallucination Detection
-            explanation, hallucination_report = await llm_explainer.generate_explanation(
-                transaction_details_str, fraud_context
+            # STEP 4: Audit Explanation + Grounding Verification
+            explanation_res = await llm_explainer.generate_explanation(
+                protected_retrieval_str, fraud_context
             )
 
             return_data.update({
@@ -102,21 +125,27 @@ async def process_transaction_async(
                 "detected_rule_tags": fraud_context.get("tags", []),
                 "mitigation_steps": fraud_context.get("mitigation_steps", []),
                 "matched_rules_details": fraud_context.get("matched_rules_details", []),
-                "explanation": explanation,
-                "grounding_score": hallucination_report.overall_grounding_score,
-                "is_grounded": hallucination_report.is_grounded,
+                "retrieval_mode": fraud_context.get("retrieval_mode", "none"),
+                "is_index_compatible": fraud_context.get("is_index_compatible", False),
+                "explanation": explanation_res.explanation,
+                "grounding_score": explanation_res.grounding_score,
+                "is_grounded": explanation_res.is_grounded,
+                "grounding_status": explanation_res.grounding_status,
             })
         else:
-            logger.info("✅ Normal Transaction: ID %s", transaction.TransactionID)
+            logger.info("✅ Normal Transaction: ID %s", masked_tx_id)
             return_data.update({
                 "fraud_context": None,
                 "detected_risk_level": "NONE",
                 "detected_rule_tags": [],
                 "mitigation_steps": [],
                 "matched_rules_details": [],
+                "retrieval_mode": "none",
+                "is_index_compatible": True,
                 "explanation": "Transaction within normal behavioral parameters.",
-                "grounding_score": 1.0,
-                "is_grounded": True,
+                "grounding_score": None,
+                "is_grounded": None,
+                "grounding_status": "unevaluated",
             })
 
         return return_data
@@ -135,35 +164,3 @@ def process_transaction(
             raw_rules=raw_rules,
         )
     )
-
-
-if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO)
-    print("\n--- Executing Suspicious Transaction Inference Demo ---")
-    sample_transaction = {
-        "TransactionID": "DEMO_TXN_001",
-        "AccountID": "ACC_DEMO_99",
-        "TransactionAmount": 3800.0,
-        "TransactionDate": "2024-06-15 02:30:00",
-        "TransactionType": "Debit",
-        "Location": "Unknown",
-        "DeviceID": "DEV_UNKNOWN",
-        "IP Address": "10.0.0.12",
-        "MerchantID": "MERCH_ELECTRONICS",
-        "Channel": "Online",
-        "CustomerAge": 21,
-        "CustomerOccupation": "Student",
-        "TransactionDuration": 15,
-        "LoginAttempts": 4,
-        "AccountBalance": 4000.0,
-        "PreviousTransactionDate": "2024-06-14 10:00:00",
-    }
-    result = process_transaction(sample_transaction)
-    print("\nAnalysis Result:")
-    print(f"- Is Fraudulent: {result['is_fraudulent']}")
-    print(f"- Detected Risk Level: {result['detected_risk_level']}")
-    print(f"- PII Entities Redacted: {result['pii_redacted_count']}")
-    print(f"- Grounding Score: {result['grounding_score']} (Grounded: {result['is_grounded']})")
-    print(f"- Rule Tags: {result['detected_rule_tags']}")
-    print(f"- Mitigation Steps: {result['mitigation_steps']}")
-    print(f"- Technical Explanation: {result['explanation']}")

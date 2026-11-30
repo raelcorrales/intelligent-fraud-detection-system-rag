@@ -6,7 +6,7 @@
 [![Ollama](https://img.shields.io/badge/Ollama-Local_Inference-orange.svg)](https://ollama.com)
 [![Tests](https://img.shields.io/badge/Tests-Pytest_Passing-success.svg)](tests/)
 
-An end-to-end system for **financial fraud detection and auditable explainability**, combining dense semantic vector retrieval (**RAG** with cosine similarity), local large language models (**Ollama**), strongly typed REST APIs (**FastAPI**), and interactive analytics dashboards (**Streamlit**).
+An end-to-end system for **financial fraud detection and auditable explainability**, combining dense semantic vector retrieval (**Hybrid RAG** with BM25 + cosine similarity), local large language models (**Ollama**), strongly typed REST APIs (**FastAPI**), and interactive analytics dashboards (**Streamlit**).
 
 > Developed by **Rael Corrales** · Python Engineer & Data Specialist
 
@@ -18,17 +18,29 @@ The pipeline processes banking transactions via a high-resilience hybrid archite
 
 ```mermaid
 flowchart TD
-    TX["Bank Transaction (JSON/REST)"] --> VAL["Pydantic V2 Validation\n(TransactionSchema)"]
-    VAL --> EMB["Dense Vectorization\n(EmbeddingManager / 768d)"]
+    TX["Bank Transaction (JSON/REST)"] --> VAL["Pydantic V2 Validation\n(Transaction / TransactionSchema)"]
+    VAL --> PRIV["Privacy & PII Protection\n(Redact AccountID, IP, TxnID)"]
     
-    subgraph Core["Detection Engine & RAG"]
-        EMB --> DET["Anomaly Detector\n(Financial Heuristics + Local LLM)"]
-        DET -->|Suspicious| RAG["Vector Semantic RAG\n(Cosine Similarity vs Rules)"]
-        DET -->|Normal| NORM["NORMAL Classification\n(Risk: NONE)"]
-        RAG --> EXP["Audit Explainer\n(LLMExplainer + Grounded Prompt)"]
+    subgraph Core["Detection Engine & Hybrid RAG"]
+        PRIV --> DET["Anomaly Detector\n(LLM vs Calibrated Heuristic Origin)"]
+        PRIV --> RET_CHECK{"Index Compatibility Check\n(Provider / Model / Dim)"}
+        
+        RET_CHECK -->|Compatible| HYB["Hybrid Search\n(Dense Vector + BM25 Sparse RRF)"]
+        RET_CHECK -->|Incompatible / Degraded| LEX["Lexical Search / Deterministic Rules\n(No Cross-Provider Vector Comparison)"]
+        
+        DET -->|Suspicious| RAG["Rule Activation & Context Assembly"]
+        HYB --> RAG
+        LEX --> RAG
+        DET -->|Normal| NORM["NORMAL Classification\n(Risk: NONE, Unevaluated)"]
+        
+        RAG --> EXP["Audit Explainer\n(LLMExplainer + Hallucination Guard)"]
+        EXP --> EVAL{"Hallucination Check"}
+        EVAL -->|Passed| GRO["Grounded Explanation\n(is_grounded: true)"]
+        EVAL -->|Failed| UNG["Suppressed / Rejected\n(is_grounded: false, ungrounded)"]
     end
 
-    EXP --> RES["Auditable Output (JSON)\n- Risk Level\n- Tags & Matched Rules\n- Actionable Mitigations\n- Technical Explanation"]
+    GRO --> RES["Auditable Output (JSON)\n- Risk Level & Origin\n- Grounding Status & Score\n- Actionable Mitigations\n- Verified Technical Explanation"]
+    UNG --> RES
     NORM --> RES
     RES --> UI["Streamlit Dashboard / API Client"]
 ```
@@ -37,12 +49,14 @@ flowchart TD
 
 ## 🚀 Key Features
 
-- **Dense Semantic Embeddings**: Normalized ($L_2$) 768-dimensional dense representations for transactions and business rules using local embedding models (`nomic-embed-text`).
-- **Cosine Similarity RAG**: Real vector similarity retrieval ($\text{cosine similarity} \ge \tau$) over structured fraud rules (`fraud_rules.json`), ensuring grounded audit justifications.
-- **Resilient Hybrid Detection**: Semantic reasoning via local LLM (`llama3.1` / `llama3.2`) paired with calibrated financial heuristics (account balance draining, brute-force login surges, and atypical execution speeds).
-- **Fault-Tolerant Infrastructure**: Exponential backoff with random jitter in [`OllamaBase`](src/fraud_detection_service/ollama_base.py) with deterministic offline fallbacks for high availability.
-- **Production REST API**: FastAPI endpoints (`/process-transaction/` and `/health`) enforced by strict Pydantic V2 contracts with interactive OpenAPI documentation (`/docs`).
-- **Cybersecurity Analytics Dashboard**: Streamlit interface with transactional KPIs, USA state choropleth risk map, IP/device anomaly hotspots, and **t-SNE** high-dimensional cluster visualization.
+- **Dense & Sparse Hybrid Retrieval**: Normalized dense representations paired with sparse BM25 indexing via Reciprocal Rank Fusion (RRF) over structured fraud rules (`fraud_rules.json`).
+- **Privacy by Design**: Sensitive identifiers (`AccountID`, `TransactionID`, and raw `IP Address`) are sanitized and masked **before** being passed to embedding generation, vector stores, or lexical search engines. Logs and internal state never leak raw customer credentials.
+- **Strict Vector Compatibility Guards**: Associating provider and model identity (`provider`, `model`, `dimension`) directly with the rule index. If an incompatible provider or dimension is detected, vector comparison is halted to prevent false matches, gracefully degrading to lexical BM25 search or deterministic domain heuristics.
+- **Production Mock Fallback Prevention**: In production environments (`ENVIRONMENT=production` or `ALLOW_MOCK_FALLBACK=false`), the system prevents mock embeddings from silently serving as vector fallbacks. Provider failures trigger explicit health degradation.
+- **Auditable Origin & Score Calibration**: Matched rules explicitly indicate their origin (`retrieval`, `retrieval_lexical`, `deterministic`, or `retrieval_and_deterministic`). Deterministic heuristic rules no longer assign artificial similarity scores (reporting `similarity_score: null`).
+- **Hallucination Detection & Grounding States**: Explanations distinguish between `grounded`, `ungrounded` (rejected by hallucination detector and suppressed), and `unevaluated` (e.g. normal transactions or rules without evidence).
+- **Service Health & Degradation Reporting**: Empty or missing fraud rule sets are actively detected, reporting the index as non-operational and reflecting `"status": "degraded"` on `/health`.
+- **Unified Domain & API Models**: The transaction entity in `src/transaction.py` and `TransactionSchema` in `main_api.py` are unified, sharing validation logic, aliases (`IP Address` / `IPAddress`), and serialization behavior.
 
 -----
 
@@ -56,19 +70,17 @@ fraudai_project/
 │   └── processed_transactions.jsonl    # Batch processed results
 ├── src/
 │   ├── config.py                       # Centralized configuration and model settings
-│   ├── transaction.py                  # Transaction domain entity
-│   ├── process_function.py             # Inference pipeline orchestrator
+│   ├── transaction.py                  # Unified transaction domain model with PII protection
+│   ├── process_function.py             # Pipeline orchestrator with privacy and degraded modes
 │   ├── app_fraude.py                   # Streamlit analytics dashboard
 │   └── fraud_detection_service/
-│       ├── ollama_base.py              # Resilient base client with retries and jitter
-│       ├── embedding_manager.py        # Vector embedding generation and normalization
-│       ├── embedding_rule_utils.py     # Rule embedding vectorization and caching
-│       ├── anomaly_detector.py         # Fraud anomaly detection (LLM + Heuristics)
-│       ├── rag_retriever.py            # Vector RAG retriever with cosine similarity
-│       └── llm_explainer.py            # Natural language audit report synthesizer
+│       ├── embedding_rule_utils.py     # Centralized rule index cache and provider guards
+│       ├── anomaly_detector.py         # Anomaly detection exposing 'llm' vs 'heuristic' origin
+│       ├── rag_retriever.py            # Hybrid RAG retriever with compatibility checks
+│       └── llm_explainer.py            # Audit explainer with grounding state enforcement
 ├── tests/
-│   └── test_pipeline.py                # Automated test suite (pytest)
-├── main_api.py                         # Production REST API with FastAPI
+│   └── test_pipeline.py                # Automated test suite covering P0/P1/P2 scenarios
+├── main_api.py                         # Production REST API with FastAPI & OpenAPI
 ├── requirements.txt                    # Project dependencies
 ├── CHANGELOG.md                        # Historical release changelog
 └── README.md
@@ -84,16 +96,16 @@ fraudai_project/
 python -m pip install -r requirements.txt
 ```
 
-### 2. Configure Models (Optional if running local Ollama)
+### 2. Configure Environment
 
-If Ollama is installed on your machine, pull the recommended models:
+Settings can be overridden via environment variables:
 
 ```bash
-ollama pull nomic-embed-text
-ollama pull llama3.1
+export ENVIRONMENT="production"         # Disables silent mock fallbacks
+export EMBEDDING_PROVIDER="ollama"      # or "openai", "gemini", "mock"
+export EMBEDDING_MODEL_NAME="nomic-embed-text"
+export LLM_MODEL_NAME="llama3.1"
 ```
-
-> **Offline Resilience Note**: If Ollama is not running, the system automatically activates deterministic vector and explanation fallbacks without crashing or raising unhandled exceptions.
 
 ### 3. Run Automated Tests
 
@@ -123,9 +135,9 @@ python -m streamlit run src/app_fraude.py
 
 -----
 
-## 📦 Sample API Response
+## 📦 Sample API Response & Contract Changes
 
-Request to `POST /process-transaction/`:
+### Response Format (`POST /process-transaction/`):
 
 ```json
 {
@@ -140,17 +152,37 @@ Request to `POST /process-transaction/`:
     "Contact customer via secure channel."
   ],
   "explanation": "Fraud Alert (CRITICAL): Transaction exhibits anomalous patterns tagged as [financial, authentication, account_takeover]. Audit rationale: A transaction consumes a very high proportion of the current account balance following multiple failed login attempts.",
+  "grounding_score": 0.94,
+  "is_grounded": true,
+  "grounding_status": "grounded",
+  "retrieval_mode": "hybrid",
+  "anomaly_detection_source": "llm",
+  "pii_redacted_count": 1,
   "matched_rules_details": [
     {
       "id": "RULE_006_LARGE_PERCENTAGE_OF_ACCOUNT_BALANCE",
       "risk_level": "CRITICAL",
-      "similarity_score": 0.85,
+      "similarity_score": 0.8841,
+      "origin": "retrieval",
       "description": "A transaction consumes a very high proportion of the current account balance..."
+    },
+    {
+      "id": "RULE_003_MULTIPLE_FAILED_LOGIN_ATTEMPTS",
+      "risk_level": "HIGH",
+      "similarity_score": null,
+      "origin": "deterministic",
+      "description": "The successful transaction is preceded by an excessive number of failed login attempts..."
     }
   ],
   "transaction_embedding_shape": [768]
 }
 ```
+
+### Compatibility Notes for API Consumers:
+- **`is_grounded`**: Defaults to `null` (not `true`). Only returns boolean `true` when evaluated and verified, `false` when evaluated and rejected as ungrounded, or `null` when unevaluated (such as normal transactions or when no rules are loaded).
+- **`grounding_status`**: Categorical field indicating `"grounded"`, `"ungrounded"`, or `"unevaluated"`.
+- **`retrieval_mode`**: Communicates whether rules were retrieved via `"hybrid"`, `"dense"`, `"lexical"`, `"deterministic"`, or `"none"`.
+- **`matched_rules_details`**: Deterministic rule activations report `"similarity_score": null` rather than an arbitrary constant (`0.85`), with `"origin": "deterministic"`.
 
 -----
 

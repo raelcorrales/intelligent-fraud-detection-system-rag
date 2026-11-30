@@ -1,15 +1,18 @@
 import logging
 from typing import Any, Optional
 from fastapi import HTTPException, status
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, Field
 
 from common_framework.api.app import create_app
-from common_framework.rag.vectorstore import InMemoryVectorStore
 
 from src.__version__ import __version__
-from src.config import EMBEDDING_MODEL_NAME, FRAUD_RULES_PATH, LLM_MODEL_NAME
-from src.fraud_detection_service.embedding_rule_utils import load_and_embed_rules
+from src.config import EMBEDDING_MODEL_NAME, LLM_MODEL_NAME
+from src.fraud_detection_service.embedding_rule_utils import (
+    get_rule_index_status,
+    load_and_embed_rules,
+)
 from src.process_function import process_transaction_async
+from src.transaction import Transaction
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -22,50 +25,25 @@ app = create_app(
     include_metrics=True,
 )
 
-_vector_store: Optional[InMemoryVectorStore] = None
-_raw_rules: Optional[list[dict[str, Any]]] = None
-
-
-async def _ensure_rules_loaded() -> tuple[InMemoryVectorStore, list[dict[str, Any]]]:
-    """Lazily initialize and cache the hybrid vector store for fraud rules."""
-    global _vector_store, _raw_rules
-    if _vector_store is None or _raw_rules is None:
-        _vector_store, _raw_rules = await load_and_embed_rules(rules_file_path=str(FRAUD_RULES_PATH))
-    return _vector_store, _raw_rules
-
-
-class TransactionSchema(BaseModel):
-    """Input validation schema for incoming banking transactions."""
-
-    model_config = ConfigDict(populate_by_name=True)
-
-    TransactionID: str = Field(..., examples=["TXN10293"])
-    AccountID: str = Field(..., examples=["ACC9821"])
-    TransactionAmount: float = Field(..., ge=0.0, examples=[2450.50])
-    TransactionDate: str = Field(..., examples=["2024-05-12 14:35:00"])
-    TransactionType: str = Field(..., examples=["Debit"])
-    Location: str = Field(default="N/A", examples=["New York"])
-    DeviceID: str = Field(default="N/A", examples=["DEV_048"])
-    IPAddress: str = Field(default="N/A", alias="IP Address", examples=["192.168.1.45"])
-    MerchantID: str = Field(default="N/A", examples=["MERCH_003"])
-    Channel: str = Field(default="Online", examples=["Online"])
-    CustomerAge: int = Field(default=35, ge=0, examples=[32])
-    CustomerOccupation: str = Field(default="Engineer", examples=["Engineer"])
-    TransactionDuration: int = Field(default=30, ge=0, examples=[12])
-    LoginAttempts: int = Field(default=1, ge=0, examples=[3])
-    AccountBalance: float = Field(default=0.0, ge=0.0, examples=[1200.00])
-    PreviousTransactionDate: Optional[str] = Field(default="N/A", examples=["2024-05-11 10:00:00"])
+# Public alias to maintain schema consistency across API and internal domain models
+TransactionSchema = Transaction
 
 
 class RuleDetail(BaseModel):
+    """Detailed audit information for an individual activated fraud rule."""
+
     id: str
     risk_level: Optional[str] = None
     similarity_score: Optional[float] = None
+    origin: Optional[str] = None
     description: Optional[str] = None
 
 
 class FraudAnalysisResponse(BaseModel):
-    """Structured, auditable fraud assessment response with grounding metrics."""
+    """
+    Structured, auditable fraud assessment response with explicit grounding metrics.
+    Differentiates between grounded, ungrounded (rejected), and unevaluated explanations.
+    """
 
     TransactionID: str
     TransactionAmount: float
@@ -74,8 +52,28 @@ class FraudAnalysisResponse(BaseModel):
     detected_rule_tags: list[str]
     mitigation_steps: list[str]
     explanation: str
-    grounding_score: float = Field(default=1.0, ge=0.0, le=1.0)
-    is_grounded: bool = True
+    grounding_score: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description="Grounding verification score between 0.0 and 1.0 (null if unevaluated).",
+    )
+    is_grounded: Optional[bool] = Field(
+        default=None,
+        description="True if grounded, False if rejected/ungrounded, null if unevaluated.",
+    )
+    grounding_status: str = Field(
+        default="unevaluated",
+        description="Categorical status: 'grounded', 'ungrounded', or 'unevaluated'.",
+    )
+    retrieval_mode: Optional[str] = Field(
+        default="none",
+        description="Retrieval mechanism used: 'hybrid', 'dense', 'lexical', 'deterministic', or 'none'.",
+    )
+    anomaly_detection_source: Optional[str] = Field(
+        default=None,
+        description="Origin of anomaly classification: 'llm' or 'heuristic'.",
+    )
     pii_redacted_count: int = 0
     matched_rules_details: Optional[list[RuleDetail]] = None
     transaction_embedding_shape: Optional[list[int]] = None
@@ -97,10 +95,19 @@ def root() -> dict[str, Any]:
 
 @app.get("/health", tags=["Health"])
 async def health_check() -> dict[str, Any]:
-    _, raw_rules = await _ensure_rules_loaded()
+    """
+    Service health check inspecting fraud rules index status and embedding provider.
+    Reports 'degraded' if rules are missing or empty.
+    """
+    index_status = await get_rule_index_status()
+    is_healthy = index_status["is_operational"]
     return {
-        "status": "healthy",
-        "rules_cached": len(raw_rules),
+        "status": "healthy" if is_healthy else "degraded",
+        "is_operational": index_status["is_operational"],
+        "rules_cached": index_status["rules_count"],
+        "embedding_provider": index_status.get("provider"),
+        "embedding_model": index_status.get("model"),
+        "index_status": index_status.get("status"),
     }
 
 
@@ -113,15 +120,11 @@ async def health_check() -> dict[str, Any]:
 async def process_single_transaction(transaction_in: TransactionSchema) -> FraudAnalysisResponse:
     """
     Process an individual banking transaction through the async Hybrid RAG + LLM pipeline.
-    Returns risk classification, triggered semantic rules, PII redaction count, and groundedness score.
+    Returns risk classification, triggered semantic rules, PII redaction count,
+    retrieval mode, and groundedness metrics without false defaulting.
     """
-    vector_store, raw_rules = await _ensure_rules_loaded()
-    data_dict = transaction_in.model_dump(by_alias=True)
-    result = await process_transaction_async(
-        transaction_data=data_dict,
-        vector_store=vector_store,
-        raw_rules=raw_rules,
-    )
+    data_dict = transaction_in.to_dict()
+    result = await process_transaction_async(transaction_data=data_dict)
 
     if "error" in result:
         raise HTTPException(
@@ -137,8 +140,11 @@ async def process_single_transaction(transaction_in: TransactionSchema) -> Fraud
         detected_rule_tags=result.get("detected_rule_tags", []),
         mitigation_steps=result.get("mitigation_steps", []),
         explanation=result.get("explanation", "No explanation available."),
-        grounding_score=float(result.get("grounding_score", 1.0)),
-        is_grounded=bool(result.get("is_grounded", True)),
+        grounding_score=result.get("grounding_score"),
+        is_grounded=result.get("is_grounded"),
+        grounding_status=result.get("grounding_status", "unevaluated"),
+        retrieval_mode=result.get("retrieval_mode", "none"),
+        anomaly_detection_source=result.get("anomaly_detection_source"),
         pii_redacted_count=int(result.get("pii_redacted_count", 0)),
         matched_rules_details=[RuleDetail(**r) for r in result.get("matched_rules_details", [])],
         transaction_embedding_shape=result.get("transaction_embedding_shape", []),

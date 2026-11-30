@@ -17,6 +17,12 @@ LLM_TEMPERATURE = float(os.getenv("llm_model_temperature", os.getenv("LLM_TEMPER
 RAG_SIMILARITY_THRESHOLD = float(os.getenv("RAG_SIMILARITY_THRESHOLD", "0.45"))
 RAG_TOP_K_RULES = int(os.getenv("RAG_TOP_K_RULES", "3"))
 
+# Environment & Fallback Settings
+ENVIRONMENT = os.getenv("ENVIRONMENT", os.getenv("ENV", "development")).lower()
+IS_PRODUCTION = ENVIRONMENT in ("production", "prod")
+EMBEDDING_PROVIDER = os.getenv("EMBEDDING_PROVIDER", "ollama")
+ALLOW_MOCK_FALLBACK = os.getenv("ALLOW_MOCK_FALLBACK", "false" if IS_PRODUCTION else "true").lower() in ("true", "1")
+
 # Resilience Settings
 OLLAMA_MAX_RETRIES = int(os.getenv("OLLAMA_MAX_RETRIES", "2"))
 OLLAMA_BASE_DELAY = float(os.getenv("OLLAMA_BASE_DELAY", "0.5"))

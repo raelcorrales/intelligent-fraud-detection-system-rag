@@ -1,5 +1,5 @@
 import logging
-from typing import Optional
+from typing import Any, Optional
 from pydantic import BaseModel, Field
 
 from common_framework.core.llm import BaseLLMClient, ChatMessage, LLMFactory, Role
@@ -19,12 +19,24 @@ class AnomalyDecision(BaseModel):
     rationale: str = Field(description="Brief one-sentence justification.")
 
 
+class AnomalyDetectionResult(BaseModel):
+    """Detailed anomaly detection result distinguishing model source and decision attributes."""
+
+    is_fraudulent: bool
+    source: str = Field(description="'llm' if inferred by language model, 'heuristic' if rule-based fallback.")
+    confidence: float = Field(ge=0.0, le=1.0)
+    rationale: str
+    decision_data: dict[str, Any] = Field(default_factory=dict)
+    pii_redacted_count: int = 0
+
+
 class AnomalyDetector:
     """
     Hybrid transaction anomaly detector powered by common_framework:
-    1. Sanitizes PII (IPs, cards, emails) before LLM inference via PIISanitizer.
+    1. Sanitizes PII before LLM inference via PIISanitizer.
     2. Requests typed Pydantic output via complete_structured().
-    3. Falls back seamlessly to calibrated financial domain heuristics when offline.
+    3. Falls back to calibrated financial domain heuristics when offline,
+       explicitly exposing the classification source and decision attributes.
     """
 
     def __init__(
@@ -37,32 +49,43 @@ class AnomalyDetector:
         self.llm_client = llm_client or LLMFactory.create("ollama", model=model_name)
         self.sanitizer = sanitizer or PIISanitizer(default_strategy=RedactionStrategy.MASK)
 
-    def _rule_based_detection(self, transaction: Transaction) -> bool:
-        """Calibrated financial heuristics for bank transaction datasets."""
+    def _rule_based_detection_detailed(self, transaction: Transaction) -> tuple[bool, list[str]]:
+        """Calibrated financial heuristics for bank transaction datasets with detailed trigger names."""
         amt = transaction.TransactionAmount
         bal = transaction.AccountBalance
         logins = transaction.LoginAttempts
         duration = transaction.TransactionDuration
-        device = transaction.DeviceID.lower()
+        device = str(transaction.DeviceID).lower()
 
+        triggers: list[str] = []
         if bal > 0 and (amt / bal) > 0.75 and amt > 1000:
-            return True
+            triggers.append("balance_drain_over_75_percent")
         if logins >= 3 and duration < 40:
-            return True
+            triggers.append("multiple_failed_logins_rapid_duration")
         if amt > 3000 and ("unknown" in device or logins >= 2):
-            return True
+            triggers.append("high_amount_untrusted_device_or_logins")
         if amt > 2500 and duration < 15:
-            return True
+            triggers.append("high_amount_express_transaction")
         if transaction.CustomerAge < 25 and amt > 1500 and (bal < 500 or (bal > 0 and amt / bal > 0.6)):
-            return True
-        return False
+            triggers.append("young_customer_high_risk_balance_ratio")
 
-    async def predict_fraud(self, transaction: Transaction) -> tuple[bool, int]:
+        return len(triggers) > 0, triggers
+
+    def _rule_based_detection(self, transaction: Transaction) -> bool:
+        """Calibrated financial heuristics for bank transaction datasets."""
+        is_fraud, _ = self._rule_based_detection_detailed(transaction)
+        return is_fraud
+
+    async def detect_anomaly(self, transaction: Transaction) -> AnomalyDetectionResult:
         """
-        Evaluate whether a transaction is fraudulent.
-        Returns (is_fraudulent, pii_entities_redacted_count).
+        Evaluate transaction anomaly status, exposing whether the source is 'llm' or 'heuristic'
+        along with associated decision data.
         """
-        raw_text = transaction.to_string_for_embedding()
+        raw_text = (
+            transaction.to_retrieval_text(protect_sensitive=False)
+            if hasattr(transaction, "to_retrieval_text")
+            else transaction.to_string_for_embedding()
+        )
         sanitized = self.sanitizer.sanitize(raw_text)
         redacted_count = len(sanitized.entities_found)
 
@@ -89,8 +112,47 @@ class AnomalyDetector:
                 model=self.model_name,
                 temperature=0.1,
             )
-            logger.info("LLM structured decision: is_fraudulent=%s (confidence=%.2f)", decision.is_fraudulent, decision.confidence)
-            return decision.is_fraudulent, redacted_count
+            logger.info(
+                "LLM structured decision: is_fraudulent=%s (confidence=%.2f)",
+                decision.is_fraudulent,
+                decision.confidence,
+            )
+            return AnomalyDetectionResult(
+                is_fraudulent=decision.is_fraudulent,
+                source="llm",
+                confidence=float(decision.confidence),
+                rationale=decision.rationale,
+                decision_data={
+                    "model": self.model_name,
+                    "confidence": decision.confidence,
+                    "rationale": decision.rationale,
+                },
+                pii_redacted_count=redacted_count,
+            )
         except Exception as exc:
             logger.debug("LLM structured classification unavailable (%s). Using financial heuristics.", exc)
-            return self._rule_based_detection(transaction), redacted_count
+            is_fraud, triggers = self._rule_based_detection_detailed(transaction)
+            confidence = 0.90 if is_fraud else 0.95
+            rationale = (
+                f"Calibrated heuristic rule match: {', '.join(triggers)}"
+                if is_fraud
+                else "Transaction within calibrated heuristic baseline limits."
+            )
+            return AnomalyDetectionResult(
+                is_fraudulent=is_fraud,
+                source="heuristic",
+                confidence=confidence,
+                rationale=rationale,
+                decision_data={
+                    "fallback_reason": str(exc),
+                    "triggered_heuristics": triggers,
+                },
+                pii_redacted_count=redacted_count,
+            )
+
+    async def predict_fraud(self, transaction: Transaction) -> tuple[bool, int]:
+        """
+        Backward compatible evaluation method returning (is_fraudulent, pii_entities_redacted_count).
+        """
+        result = await self.detect_anomaly(transaction)
+        return result.is_fraudulent, result.pii_redacted_count
