@@ -1,0 +1,183 @@
+{
+  "name": "fraud-rules-golden-dataset",
+  "version": "0.1.0",
+  "description": "Curated banking fraud scenarios mapped to canonical rules in data/fraud_rules.json for retrieval and explainability regression testing.",
+  "cases": [
+    {
+      "id": "FRAUD_CASE_001_BALANCE_DRAIN_FAILED_LOGINS",
+      "query": "High-value debit transaction of $4200.00 consuming 93% of account balance ($4500.00) after 4 failed login attempts from an unknown device.",
+      "expected_doc_ids": [
+        "RULE_006_LARGE_PERCENTAGE_OF_ACCOUNT_BALANCE",
+        "RULE_003_MULTIPLE_FAILED_LOGIN_ATTEMPTS",
+        "RULE_001_HIGH_VALUE_UNUSUAL_CATEGORY",
+        "RULE_005_UNUSUAL_DEVICE_OR_CHANNEL"
+      ],
+      "relevance_scores": {
+        "RULE_006_LARGE_PERCENTAGE_OF_ACCOUNT_BALANCE": 1.0,
+        "RULE_003_MULTIPLE_FAILED_LOGIN_ATTEMPTS": 1.0,
+        "RULE_001_HIGH_VALUE_UNUSUAL_CATEGORY": 0.7,
+        "RULE_005_UNUSUAL_DEVICE_OR_CHANNEL": 0.5
+      },
+      "reference_answer": "Critical fraud alert triggered by large percentage of account balance drained, multiple failed login attempts prior to transaction, high transaction amount, and unknown device usage.",
+      "metadata": {
+        "scenario": "account_takeover_balance_drain",
+        "transaction": {
+          "TransactionID": "TXN_EVAL_001",
+          "AccountID": "ACC_EVAL_101",
+          "TransactionAmount": 4200.0,
+          "TransactionDate": "2024-05-10 03:15:00",
+          "TransactionType": "Debit",
+          "Location": "Unknown",
+          "DeviceID": "DEV_UNKNOWN",
+          "IP Address": "10.0.0.99",
+          "MerchantID": "MERCH_JEWELRY",
+          "Channel": "Online",
+          "CustomerAge": 22,
+          "CustomerOccupation": "Student",
+          "TransactionDuration": 10,
+          "LoginAttempts": 4,
+          "AccountBalance": 4500.0,
+          "PreviousTransactionDate": "2024-05-01 10:00:00"
+        }
+      }
+    },
+    {
+      "id": "FRAUD_CASE_002_BRUTE_FORCE_RAPID_EXECUTION",
+      "query": "Rapid online debit of $1850.00 completed in 8 seconds immediately after 5 failed login attempts.",
+      "expected_doc_ids": [
+        "RULE_003_MULTIPLE_FAILED_LOGIN_ATTEMPTS",
+        "RULE_004_SHORT_TRANSACTION_DURATION_AFTER_LOGIN_SPIKE"
+      ],
+      "relevance_scores": {
+        "RULE_003_MULTIPLE_FAILED_LOGIN_ATTEMPTS": 1.0,
+        "RULE_004_SHORT_TRANSACTION_DURATION_AFTER_LOGIN_SPIKE": 0.9
+      },
+      "reference_answer": "High-risk authentication anomaly: multiple failed login attempts followed by an express 8-second transaction suggesting automated takeover.",
+      "metadata": {
+        "scenario": "brute_force_express_takeover",
+        "transaction": {
+          "TransactionID": "TXN_EVAL_002",
+          "AccountID": "ACC_EVAL_102",
+          "TransactionAmount": 1850.0,
+          "TransactionDate": "2024-05-12 14:20:00",
+          "TransactionType": "Debit",
+          "Location": "Chicago",
+          "DeviceID": "DEV_019",
+          "IP Address": "172.16.0.42",
+          "MerchantID": "MERCH_ELECTRONICS",
+          "Channel": "Online",
+          "CustomerAge": 41,
+          "CustomerOccupation": "Doctor",
+          "TransactionDuration": 8,
+          "LoginAttempts": 5,
+          "AccountBalance": 12000.0,
+          "PreviousTransactionDate": "2024-05-11 09:00:00"
+        }
+      }
+    },
+    {
+      "id": "FRAUD_CASE_003_HIGH_VALUE_LUXURY_DRAIN",
+      "query": "High-value $3600.00 luxury purchase draining 90% of a $4000.00 account balance by a retired customer.",
+      "expected_doc_ids": [
+        "RULE_006_LARGE_PERCENTAGE_OF_ACCOUNT_BALANCE",
+        "RULE_001_HIGH_VALUE_UNUSUAL_CATEGORY"
+      ],
+      "relevance_scores": {
+        "RULE_006_LARGE_PERCENTAGE_OF_ACCOUNT_BALANCE": 1.0,
+        "RULE_001_HIGH_VALUE_UNUSUAL_CATEGORY": 0.9
+      },
+      "reference_answer": "Critical financial anomaly due to high-value unusual purchase consuming 90% of the available account balance.",
+      "metadata": {
+        "scenario": "high_value_balance_depletion",
+        "transaction": {
+          "TransactionID": "TXN_EVAL_003",
+          "AccountID": "ACC_EVAL_103",
+          "TransactionAmount": 3600.0,
+          "TransactionDate": "2024-05-15 16:40:00",
+          "TransactionType": "Debit",
+          "Location": "Miami",
+          "DeviceID": "DEV_044",
+          "IP Address": "198.51.100.12",
+          "MerchantID": "MERCH_LUXURY_WATCH",
+          "Channel": "Online",
+          "CustomerAge": 67,
+          "CustomerOccupation": "Retired",
+          "TransactionDuration": 25,
+          "LoginAttempts": 1,
+          "AccountBalance": 4000.0,
+          "PreviousTransactionDate": "2024-05-14 11:30:00"
+        }
+      }
+    },
+    {
+      "id": "FRAUD_CASE_004_UNKNOWN_DEVICE_HIGH_AMOUNT",
+      "query": "High-amount $3200.00 online transaction executed from an unknown device with 2 login attempts.",
+      "expected_doc_ids": [
+        "RULE_001_HIGH_VALUE_UNUSUAL_CATEGORY",
+        "RULE_005_UNUSUAL_DEVICE_OR_CHANNEL"
+      ],
+      "relevance_scores": {
+        "RULE_001_HIGH_VALUE_UNUSUAL_CATEGORY": 1.0,
+        "RULE_005_UNUSUAL_DEVICE_OR_CHANNEL": 0.9
+      },
+      "reference_answer": "Suspicious high-value transaction executed from an unrecognized device requiring additional authentication and manual review.",
+      "metadata": {
+        "scenario": "unrecognized_device_high_value",
+        "transaction": {
+          "TransactionID": "TXN_EVAL_004",
+          "AccountID": "ACC_EVAL_104",
+          "TransactionAmount": 3200.0,
+          "TransactionDate": "2024-05-18 21:05:00",
+          "TransactionType": "Debit",
+          "Location": "Los Angeles",
+          "DeviceID": "Unknown_Mobile_99",
+          "IP Address": "203.0.113.55",
+          "MerchantID": "MERCH_TRAVEL",
+          "Channel": "Online",
+          "CustomerAge": 34,
+          "CustomerOccupation": "Engineer",
+          "TransactionDuration": 32,
+          "LoginAttempts": 2,
+          "AccountBalance": 15000.0,
+          "PreviousTransactionDate": "2024-05-16 18:10:00"
+        }
+      }
+    },
+    {
+      "id": "FRAUD_CASE_005_EXPRESS_HIGH_AMOUNT_DRAIN",
+      "query": "Express $2900.00 withdrawal completed in 9 seconds consuming 82% of account balance.",
+      "expected_doc_ids": [
+        "RULE_006_LARGE_PERCENTAGE_OF_ACCOUNT_BALANCE",
+        "RULE_001_HIGH_VALUE_UNUSUAL_CATEGORY",
+        "RULE_004_SHORT_TRANSACTION_DURATION_AFTER_LOGIN_SPIKE"
+      ],
+      "relevance_scores": {
+        "RULE_006_LARGE_PERCENTAGE_OF_ACCOUNT_BALANCE": 1.0,
+        "RULE_001_HIGH_VALUE_UNUSUAL_CATEGORY": 0.8,
+        "RULE_004_SHORT_TRANSACTION_DURATION_AFTER_LOGIN_SPIKE": 0.7
+      },
+      "reference_answer": "Critical alert for rapid high-value withdrawal draining a large percentage of account balance in under 10 seconds.",
+      "metadata": {
+        "scenario": "express_account_drain",
+        "transaction": {
+          "TransactionID": "TXN_EVAL_005",
+          "AccountID": "ACC_EVAL_105",
+          "TransactionAmount": 2900.0,
+          "TransactionDate": "2024-05-20 02:45:00",
+          "TransactionType": "Debit",
+          "Location": "Houston",
+          "DeviceID": "DEV_007",
+          "IP Address": "192.0.2.88",
+          "MerchantID": "MERCH_ATM_CASH",
+          "Channel": "ATM",
+          "CustomerAge": 29,
+          "CustomerOccupation": "Analyst",
+          "TransactionDuration": 9,
+          "LoginAttempts": 2,
+          "AccountBalance": 3500.0,
+          "PreviousTransactionDate": "2024-05-19 15:00:00"
+        }
+      }
+    }
+  ]
+}

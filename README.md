@@ -57,6 +57,7 @@ flowchart TD
 - **Hallucination Detection & Grounding States**: Explanations distinguish between `grounded`, `ungrounded` (rejected by hallucination detector and suppressed), and `unevaluated` (e.g. normal transactions or rules without evidence).
 - **Service Health & Degradation Reporting**: Empty or missing fraud rule sets are actively detected, reporting the index as non-operational and reflecting `"status": "degraded"` on `/health`.
 - **Unified Domain & API Models**: The transaction entity in `src/transaction.py` and `TransactionSchema` in `main_api.py` are unified, sharing validation logic, aliases (`IP Address` / `IPAddress`), and serialization behavior.
+- **RAG Evaluation & Regression Quality Gates**: Integrated with `rag-evaluation-framework` using a curated golden dataset (`data/fraud_eval_dataset.json`) to benchmark retrieval (`Recall@K`, `Precision@K`, `MRR`, `NDCG@K`), optional LLM-as-a-Judge generation quality (`Faithfulness`, `Answer Relevancy` via `OllamaLLMJudge`), and baseline regression checks.
 
 -----
 
@@ -67,6 +68,7 @@ fraudai_project/
 ├── data/
 │   ├── bank_transactions_data_2.csv    # Kaggle banking transactions dataset
 │   ├── fraud_rules.json                # Structured fraud rules catalog
+│   ├── fraud_eval_dataset.json         # Golden dataset for RAG evaluation & quality gates
 │   └── processed_transactions.jsonl    # Batch processed results
 ├── src/
 │   ├── config.py                       # Centralized configuration and model settings
@@ -77,9 +79,11 @@ fraudai_project/
 │       ├── embedding_rule_utils.py     # Centralized rule index cache and provider guards
 │       ├── anomaly_detector.py         # Anomaly detection exposing 'llm' vs 'heuristic' origin
 │       ├── rag_retriever.py            # Hybrid RAG retriever with compatibility checks
+│       ├── rag_evaluator.py            # RAG evaluation runner, OllamaLLMJudge & quality gates
 │       └── llm_explainer.py            # Audit explainer with grounding state enforcement
 ├── tests/
-│   └── test_pipeline.py                # Automated test suite covering P0/P1/P2 scenarios
+│   ├── test_pipeline.py                # Automated test suite covering P0/P1/P2 scenarios
+│   └── test_rag_evaluation.py          # RAG evaluation & regression gate tests
 ├── main_api.py                         # Production REST API with FastAPI & OpenAPI
 ├── requirements.txt                    # Project dependencies
 ├── CHANGELOG.md                        # Historical release changelog
@@ -110,16 +114,31 @@ export LLM_MODEL_NAME="llama3.1"
 ### 3. Run Automated Tests
 
 ```bash
-python -m pytest tests/test_pipeline.py -v
+python -m pytest tests/ -v
 ```
 
-### 4. Run CLI Demo
+### 4. Run RAG Evaluation & Quality Gates
+
+Benchmark retrieval and regression quality gates against the golden dataset (`data/fraud_eval_dataset.json`):
+
+```bash
+# Retrieval metrics & quality gates (offline-safe)
+python -m src.fraud_detection_service.rag_evaluator
+
+# Include Ollama LLM-as-a-Judge (faithfulness & answer_relevancy) and save baseline report
+python -m src.fraud_detection_service.rag_evaluator --with-judge --save-report eval_report.json
+
+# Compare a new run against a saved baseline report
+python -m src.fraud_detection_service.rag_evaluator --baseline eval_report.json
+```
+
+### 5. Run CLI Demo
 
 ```bash
 python -m src.process_function
 ```
 
-### 5. Launch REST API
+### 6. Launch REST API
 
 ```bash
 python -m uvicorn main_api:app --reload --port 8000
@@ -127,7 +146,7 @@ python -m uvicorn main_api:app --reload --port 8000
 - Interactive Swagger docs: [http://localhost:8000/docs](http://localhost:8000/docs)
 - Health probe: [http://localhost:8000/health](http://localhost:8000/health)
 
-### 6. Launch Streamlit Dashboard
+### 7. Launch Streamlit Dashboard
 
 ```bash
 python -m streamlit run src/app_fraude.py
